@@ -93,7 +93,11 @@ static Settings settings[NVS_CONFIG_COUNT] = {
     [NVS_CONFIG_AUTO_FAN_SPEED]                        = {.nvs_key_name = "autofanspeed",    .type = TYPE_BOOL,  .default_value = {.b   = true},                                        .rest_name = "autofanspeed",                       .min = 0,  .max = 1},
     [NVS_CONFIG_MANUAL_FAN_SPEED]                      = {.nvs_key_name = "manualfanspeed",  .type = TYPE_U16,   .default_value = {.u16 = 100},                                         .rest_name = "manualFanSpeed",                     .min = 0,  .max = 100},
     [NVS_CONFIG_MIN_FAN_SPEED]                         = {.nvs_key_name = "minfanspeed",     .type = TYPE_U16,   .default_value = {.u16 = 25},                                          .rest_name = "minFanSpeed",                        .min = 0,  .max = 99},
-    [NVS_CONFIG_TEMP_TARGET]                           = {.nvs_key_name = "temptarget",      .type = TYPE_U16,   .default_value = {.u16 = 60},                                          .rest_name = "temptarget",                         .min = 35, .max = 66},
+    [NVS_CONFIG_PROTO_RAMP_STEP_FBDIV]                 = {.nvs_key_name = "rampstep",        .type = TYPE_U16,   .default_value = {.u16 = 8},                                           .rest_name = "rampStepFbdiv",                      .min = 1,  .max = 400},
+    [NVS_CONFIG_PROTO_RAMP_MODE]                       = {.nvs_key_name = "rampmode",        .type = TYPE_U16,   .default_value = {.u16 = 0},                                           .rest_name = "rampMode",                           .min = 0,  .max = 1},
+    [NVS_CONFIG_PROTO_CHIP_TRIM]                       = {.nvs_key_name = "chiptrim",        .type = TYPE_STR,   .default_value = {.str = (char *)"0,0,0,0"},                           .rest_name = "chipFbdivTrim",                      .min = 0,  .max = 47},
+    [NVS_CONFIG_PROTO_RAMP_DWELL_MS]                   = {.nvs_key_name = "rampdwell",       .type = TYPE_U16,   .default_value = {.u16 = 0},                                         .rest_name = "rampDwellMs",                        .min = 0,  .max = 5000},
+    [NVS_CONFIG_TEMP_TARGET]                           = {.nvs_key_name = "temptarget",      .type = TYPE_U16,   .default_value = {.u16 = 60},                                          .rest_name = "temptarget",                         .min = 35, .max = 85},
     [NVS_CONFIG_OVERHEAT_MODE]                         = {.nvs_key_name = "overheat_mode",   .type = TYPE_BOOL,                                                                         .rest_name = "overheat_mode",                      .min = 0,  .max = 0},
 
     [NVS_CONFIG_STATISTICS_FREQUENCY]                  = {.nvs_key_name = "statsFrequency",  .type = TYPE_U16,                                                                          .rest_name = "statsFrequency",                     .min = 0,  .max = UINT16_MAX},
@@ -604,6 +608,12 @@ void nvs_config_set_float(NvsConfigKey key, float value)
 {
     Settings *setting = nvs_config_get_settings(key);
     if (!setting || setting->type != TYPE_FLOAT || fabsf(setting->value[0].f - value) < 0.001f) return;
+
+    // Update the cache now so readers never see the old value while the save
+    // is queued (a persisted safe frequency read back stale caused requalify loops).
+    xSemaphoreTake(nvs_cache_mutex, portMAX_DELAY);
+    setting->value[0].f = value;
+    xSemaphoreGive(nvs_cache_mutex);
 
     ConfigUpdate update = { .key = key, .type = TYPE_FLOAT, .value.f = value };
     xQueueSend(nvs_save_queue, &update, portMAX_DELAY);

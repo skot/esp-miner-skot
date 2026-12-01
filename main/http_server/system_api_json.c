@@ -8,6 +8,8 @@
 #include "nvs_config.h"
 #include "sv2_protocol.h"
 #include "vcore.h"
+#include "mc3.h"
+#include <stdlib.h>
 #include "connect.h"
 #include "hashrate_monitor_task.h"
 #include "cjson_utils.h"
@@ -70,6 +72,41 @@ static void system_api_add_telemetry(cJSON *root, GlobalState *g) {
             cJSON_AddItemToArray(domain_voltages,
                 cJSON_CreateNumber(g->POWER_MANAGEMENT_MODULE.domain_voltages[i]));
         }
+    }
+    const PowerManagementModule *pmm = &g->POWER_MANAGEMENT_MODULE;
+    cJSON *dom_mv = cJSON_CreateArray();
+    if (dom_mv) {
+        cJSON_AddItemToObject(root, "asicDomainVoltages", dom_mv);
+        for (uint8_t i = 0; i < pmm->asic_domain_count && i < MAX_ASIC_TEMPS; i++) {
+            cJSON *row = cJSON_CreateArray();
+            for (int d = 0; d < 4; d++) cJSON_AddItemToArray(row, cJSON_CreateNumber(pmm->asic_domain_mv[i][d]));
+            cJSON_AddItemToArray(dom_mv, row);
+        }
+    }
+    cJSON *dom_pct = cJSON_CreateArray();
+    if (dom_pct) {
+        cJSON_AddItemToObject(root, "asicDomainThroughput", dom_pct);
+        for (uint8_t i = 0; i < pmm->asic_domain_pct_count && i < MAX_ASIC_TEMPS; i++) {
+            cJSON *row = cJSON_CreateArray();
+            for (int d = 0; d < 4; d++) cJSON_AddItemToArray(row, cJSON_CreateNumber(pmm->asic_domain_pct[i][d]));
+            cJSON_AddItemToArray(dom_pct, row);
+        }
+    }
+    cJSON_AddNumberToObject(root, "qualActive", pmm->qual_active ? 1 : 0);
+    cJSON_AddFloatToObject(root, "qualFrequency", pmm->qual_frequency);
+    cJSON_AddFloatToObject(root, "qualThroughput", pmm->qual_throughput);
+    cJSON_AddFloatToObject(root, "qualMinChip", pmm->qual_min_chip);
+    cJSON_AddNumberToObject(root, "qualBalance", pmm->qual_balance_mv);
+    cJSON_AddStringToObject(root, "qualStatus", pmm->qual_status);
+    {
+        char *trim = nvs_config_get_string(NVS_CONFIG_PROTO_CHIP_TRIM);
+        cJSON_AddStringToObject(root, "chipFbdivTrim", trim ? trim : "");
+        free(trim);
+        float cf[8];
+        uint8_t n = MC3_get_chip_frequencies(cf, 8);
+        cJSON *arr = cJSON_CreateArray();
+        for (uint8_t i = 0; i < n; i++) cJSON_AddItemToArray(arr, cJSON_CreateNumber(cf[i]));
+        cJSON_AddItemToObject(root, "chipFrequencies", arr);
     }
     cJSON_AddFloatToObject(root, "actualFrequency", g->POWER_MANAGEMENT_MODULE.actual_frequency);
     cJSON_AddFloatToObject(root, "regulatorVoltage", g->POWER_MANAGEMENT_MODULE.regulator_voltage);

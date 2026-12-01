@@ -309,6 +309,36 @@
                         </div>
                     </ng-container>
 
+                    <div class="mb-3" *ngIf="info.qualActive === 1 || info.qualStatus">
+                        <h6 class="flex justify-content-between mb-1">
+                            <span>{{ info.qualActive === 1 ? 'Qualifying' : 'Last qualification' }}</span>
+                            <span [class.text-red-500]="info.qualStatus === 'REJECT'">
+                                {{info.qualFrequency | number: '1.0-3'}} MHz &middot; {{info.qualThroughput | number: '1.1-1'}}% (min chip {{info.qualMinChip | number: '1.1-1'}}%) &middot; &Delta;{{info.qualBalance}} mV &middot; {{info.qualStatus}}
+                            </span>
+                        </h6>
+                    </div>
+
+                    <div class="mb-3" *ngIf="info.asicDomainVoltages?.length">
+                        <h6 class="mb-1">MC3 Internal Domains (D0&ndash;D3)</h6>
+                        <div class="flex justify-content-between text-sm mb-1" *ngFor="let row of info.asicDomainVoltages; let i = index; trackBy: trackByIndex">
+                            <span>A{{ i + 1 }}</span>
+                            <span *ngFor="let mv of row; let d = index; trackBy: trackByIndex"
+                                  [class.text-red-500]="mv > 0 && (mv < 280 || mv > 320) || (info.asicDomainThroughput?.[i]?.[d] ?? 100) < 90"
+                                  [class.text-500]="mv <= 0">
+                                D{{d}} {{ mv > 0 ? (mv | number: '1.0-0') + ' mV' : 'n/a' }}<ng-container *ngIf="info.asicDomainThroughput?.[i]?.[d] !== undefined"> ({{ info.asicDomainThroughput?.[i]?.[d] | number: '1.0-0' }}%)</ng-container>
+                            </span>
+                        </div>
+                    </div>
+
+                    <div class="mb-3" *ngIf="info.domainVoltages?.length === 2">
+                        <h6 class="flex justify-content-between mb-1">
+                            PCB Half-Stacks (lower / upper)
+                            <span [class.text-red-500]="(info.domainVoltages[1] - info.domainVoltages[0]) > 30 || (info.domainVoltages[0] - info.domainVoltages[1]) > 30">
+                                {{info.domainVoltages[0]}} / {{info.domainVoltages[1]}} mV (&Delta;{{info.domainVoltages[1] - info.domainVoltages[0]}})
+                            </span>
+                        </h6>
+                    </div>
+
                     <ng-template #legacyAsicVoltage>
                         <div>
                             <h6 class="flex justify-content-between mb-1">

@@ -17,10 +17,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define POLL_RATE 100
 #define MAX_TEMP 90.0
-#define THROTTLE_TEMP 75.0
+#define THROTTLE_TEMP 85.0
 #define SAFE_TEMP 45.0
 
 #define VOLTAGE_START_THROTTLE 4900
@@ -73,10 +74,27 @@ static void mining_stop(GlobalState * GLOBAL_STATE)
         // Proto restarts re-run the complete ordered power/qualification path.
         GLOBAL_STATE->ASIC_initalized = false;
         GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = 0;
+        // Powered-down MC3s cannot report temperature; drop the last readings so
+        // a stale hot value cannot re-trigger overheat safe mode in a loop.
+        memset(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.asic_temps, 0,
+            sizeof(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.asic_temps));
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.chip_temp_avg = 0.0f;
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.chip_temp2_avg = -1.0f;
         vTaskDelay(100 / portTICK_PERIOD_MS);
         asic_prepare_power(GLOBAL_STATE);
         VCORE_set_voltage(GLOBAL_STATE, 0.0f);
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        // Re-powering MC3s before the series stack has drained leaves the
+        // chain unresponsive. Wait for <=100 mV, then hold off for 1 s.
+        int64_t discharge_start_us = esp_timer_get_time();
+        int16_t stack_mv = VCORE_get_regulator_voltage_mv(GLOBAL_STATE);
+        while ((stack_mv < 0 || stack_mv > 100) &&
+               esp_timer_get_time() - discharge_start_us < 10000000) {
+            vTaskDelay(50 / portTICK_PERIOD_MS);
+            stack_mv = VCORE_get_regulator_voltage_mv(GLOBAL_STATE);
+        }
+        ESP_LOGI(TAG, "Proto stack discharged to %d mV after %lld ms; holding off 1000 ms",
+            stack_mv, (long long)((esp_timer_get_time() - discharge_start_us) / 1000));
+        vTaskDelay(1000 / portTICK_PERIOD_MS);
         uart_flush(UART_NUM_1);
         ESP_LOGI(TAG, "Mining stopped");
         return;
@@ -271,6 +289,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
     
     float last_asic_frequency = power_management->frequency_value;
+    char last_chip_trim[48] = {0};
 
     vTaskDelay(500 / portTICK_PERIOD_MS);
     bool is_proto_mc3 =
@@ -320,6 +339,10 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                     upper_domain_mv,
                     upper_domain_mv - lower_domain_mv,
                     power_management->regulator_voltage);
+                if (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == MC3) {
+                    log_proto_pvt_stack_voltages(GLOBAL_STATE, "live",
+                        GLOBAL_STATE->DEVICE_CONFIG.family.asic_count);
+                }
                 proto_domain_last_log_us = now_us;
             }
         }
@@ -341,9 +364,9 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             continue;
         }
 
-        bool asic_overheat =
-            power_management->chip_temp_avg > THROTTLE_TEMP
-            || power_management->chip_temp2_avg > THROTTLE_TEMP;
+        bool asic_overheat = GLOBAL_STATE->ASIC_initalized &&
+            (power_management->chip_temp_avg > THROTTLE_TEMP
+             || power_management->chip_temp2_avg > THROTTLE_TEMP);
 
         if ((power_management->vr_temp > TPS546_THROTTLE_TEMP || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
             if (power_management->chip_temp2_avg > 0) {
@@ -420,21 +443,84 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             GLOBAL_STATE->DEVICE_CONFIG.family.id == PROTO && !GLOBAL_STATE->ASIC_initalized;
         bool voltage_changed = core_voltage != last_core_voltage;
         bool frequency_changed = asic_frequency != last_asic_frequency;
+        bool trim_changed = false;
+        if (is_proto_mc3) {
+            char *trim_str = nvs_config_get_string(NVS_CONFIG_PROTO_CHIP_TRIM);
+            if (trim_str != NULL) {
+                if (last_chip_trim[0] == '\0') {
+                    strlcpy(last_chip_trim, trim_str, sizeof(last_chip_trim));
+                } else if (strcmp(trim_str, last_chip_trim) != 0) {
+                    trim_changed = true;
+                    strlcpy(last_chip_trim, trim_str, sizeof(last_chip_trim));
+                }
+                free(trim_str);
+            }
+        }
 
         if (is_proto_mc3 && GLOBAL_STATE->ASIC_initalized &&
             !GLOBAL_STATE->SELF_TEST_MODULE.is_active &&
-            (voltage_changed || frequency_changed)) {
+            voltage_changed && !frequency_changed && !trim_changed) {
+            // Voltage-only change while mining: step Vcore live in 10 mV
+            // increments; PLLs and work are untouched, no requalification.
+            int step = core_voltage > last_core_voltage ? 10 : -10;
+            uint16_t mv = last_core_voltage;
+            ESP_LOGI(TAG, "Proto live Vcore change %u -> %u mV/domain while mining",
+                last_core_voltage, core_voltage);
+            while (mv != core_voltage) {
+                int remaining = (int)core_voltage - (int)mv;
+                mv = (abs(remaining) <= 10) ? core_voltage : (uint16_t)((int)mv + step);
+                VCORE_set_voltage(GLOBAL_STATE, (float)mv / 1000.0f);
+                ESP_LOGI(TAG, "Proto live Vcore step: %u mV/domain", mv);
+                vTaskDelay(500 / portTICK_PERIOD_MS);
+            }
+            last_core_voltage = core_voltage;
+            continue;
+        }
+
+        if (is_proto_mc3 && GLOBAL_STATE->ASIC_initalized &&
+            !GLOBAL_STATE->SELF_TEST_MODULE.is_active &&
+            (voltage_changed || frequency_changed || trim_changed)) {
+            if (trim_changed) {
+                ESP_LOGI(TAG, "Proto per-chip FBDIV trim changed to \"%s\"; live requalification", last_chip_trim);
+            }
             ESP_LOGI(TAG,
                 "Proto operating point changed to %u mV/domain, %.0f MHz; restarting ordered qualification",
                 core_voltage, asic_frequency);
+            float previous_frequency = last_asic_frequency;
             last_core_voltage = core_voltage;
             last_asic_frequency = asic_frequency;
-            mining_stop(GLOBAL_STATE);
-            if (mining_start(GLOBAL_STATE) == 0) {
-                ESP_LOGE(TAG, "Proto operating-point qualification restart failed");
+            int retarget = 0;
+            if (!voltage_changed) {
+                // Frequency-only change: pause jobs and step the live chain from
+                // the current frequency instead of power-cycling from 100 MHz.
+                GLOBAL_STATE->ASIC_initalized = false;
+                vTaskDelay(200 / portTICK_PERIOD_MS);
+                power_management->frequency_value = asic_frequency;
+                retarget = asic_proto_retarget_frequency(GLOBAL_STATE, previous_frequency);
+                if (retarget > 0) {
+                    power_management->expected_hashrate = expected_hashrate(GLOBAL_STATE);
+                    ASIC_set_nonce_space(GLOBAL_STATE);
+                    GLOBAL_STATE->ASIC_initalized = true;
+                    ESP_LOGI(TAG, "Proto live retarget complete at %.0f MHz",
+                        power_management->frequency_value);
+                } else if (retarget < 0) {
+                    ESP_LOGE(TAG, "Proto live retarget aborted on over-temperature; powering down");
+                    mining_stop(GLOBAL_STATE);
+                } else {
+                    ESP_LOGW(TAG, "Proto live retarget failed; falling back to full power-cycled qualification");
+                }
+            }
+            if (retarget == 0) {
+                mining_stop(GLOBAL_STATE);
+                if (mining_start(GLOBAL_STATE) == 0) {
+                    ESP_LOGE(TAG, "Proto operating-point qualification restart failed");
+                }
             }
             last_core_voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-            last_asic_frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+            // NVS writes are asynchronous: a just-persisted safe frequency may
+            // not read back yet, which caused a step-down requalify loop. The
+            // ramp updates frequency_value directly, so sync from it.
+            last_asic_frequency = power_management->frequency_value;
             continue;
         }
 

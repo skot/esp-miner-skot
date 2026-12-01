@@ -28,6 +28,19 @@ typedef struct
     float current;
     float core_voltage;
     float regulator_voltage;
+    // MC3 internal series domains (D0..D3) per ASIC, mV; 0 = sensor invalid
+    float asic_domain_mv[MAX_ASIC_TEMPS][4];
+    uint8_t asic_domain_count;
+    // Absolute per-domain throughput (% of ideal) from the latest qualification step
+    float asic_domain_pct[MAX_ASIC_TEMPS][4];
+    uint8_t asic_domain_pct_count;
+    // Qualification progress (published while ASICs are being qualified)
+    uint8_t qual_active;
+    float qual_frequency;
+    float qual_throughput;
+    float qual_min_chip;
+    int16_t qual_balance_mv;
+    char qual_status[8];
 } PowerManagementModule;
 
 void POWER_MANAGEMENT_init_frequency(void * pvParameters);

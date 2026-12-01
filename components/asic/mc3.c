@@ -407,8 +407,79 @@ static uint32_t mc3_build_header(uint8_t chip_id, uint8_t chip_num, uint8_t mode
         | data_length;
 }
 
+static bool mc3_wait_pll_lock_all(uint32_t timeout_ms)
+{
+    int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000);
+    do {
+        bool all = true;
+        for (uint8_t chip_id = 0; chip_id < mc3_chip_count; chip_id++) {
+            uint32_t pll_en = 0;
+            if (!(mc3_read_register(chip_id, 0x00040004, &pll_en) && (pll_en & 0x4))) {
+                all = false;
+                break;
+            }
+        }
+        if (all) return true;
+        vTaskDelay(pdMS_TO_TICKS(2));
+    } while (esp_timer_get_time() < deadline_us);
+    ESP_LOGE(TAG, "PLL0 lock not seen before ungating cores");
+    return false;
+}
+
+/*
+ * Vendor-recommended live-stepping family: REFDIV=5, POSTDIV (2,1) = /6.
+ * f = 25 MHz * FBDIV / (5 * 3 * 2) = FBDIV / 1.2, VCO = 5 * FBDIV (2-4 GHz),
+ * so FBDIV 400..800 covers 333.3..666.7 MHz in 0.833 MHz steps with only
+ * FBDIV changing between neighbours.
+ */
+#define MC3_FAMILY6_MIN_FBDIV 400
+#define MC3_FAMILY6_MAX_FBDIV 800
+/*
+ * Active live-stepping family. /6 (POSTDIV 2,1): FBDIV/1.2 -> 333.3..666.7 MHz.
+ * /5 (POSTDIV 4,0): FBDIV/1.0 -> 400..800 MHz in 1 MHz steps, same VCO range.
+ * The family is chosen before the boot ramp (MC3_select_pll_family) so the
+ * divider switch happens during the low-load climb, never live under load.
+ */
+static int mc3_family_div = 6;
+#define MC3_FAMILY_RATIO ((float)mc3_family_div / 5.0f)
+#define MC3_FAMILY6_MIN_MHZ (MC3_FAMILY6_MIN_FBDIV / MC3_FAMILY_RATIO)
+#define MC3_FAMILY6_MAX_MHZ (MC3_FAMILY6_MAX_FBDIV / MC3_FAMILY_RATIO)
+static mc3_pll_config_t mc3_family6_config;
+
+int MC3_pll_family_for(float target_mhz)
+{
+    return target_mhz > (MC3_FAMILY6_MAX_FBDIV / 1.2f) + 0.01f ? 5 : 6;
+}
+
+int MC3_active_pll_family(void) { return mc3_family_div; }
+
+void MC3_select_pll_family(float target_mhz)
+{
+    int div = MC3_pll_family_for(target_mhz);
+    if (div != mc3_family_div) {
+        ESP_LOGW(TAG, "MC3 PLL live family /%d -> /%d (target %.1f MHz)", mc3_family_div, div, target_mhz);
+    }
+    mc3_family_div = div;
+}
+
+static const mc3_pll_config_t *mc3_family6(float frequency_mhz)
+{
+    int fbdiv = (int)(frequency_mhz * MC3_FAMILY_RATIO + 0.5f);
+    if (fbdiv < MC3_FAMILY6_MIN_FBDIV) fbdiv = MC3_FAMILY6_MIN_FBDIV;
+    if (fbdiv > MC3_FAMILY6_MAX_FBDIV) fbdiv = MC3_FAMILY6_MAX_FBDIV;
+    mc3_family6_config.refdiv = 5;
+    mc3_family6_config.fbdiv = (uint16_t)fbdiv;
+    mc3_family6_config.postdiv1 = mc3_family_div == 5 ? 4 : 2;
+    mc3_family6_config.postdiv2 = mc3_family_div == 5 ? 0 : 1;
+    mc3_family6_config.frequency_mhz = (float)fbdiv / MC3_FAMILY_RATIO;
+    return &mc3_family6_config;
+}
+
 static const mc3_pll_config_t *mc3_get_pll_config(float frequency_mhz)
 {
+    if (frequency_mhz >= MC3_FAMILY6_MIN_MHZ - 0.01f && frequency_mhz <= MC3_FAMILY6_MAX_MHZ + 0.01f) {
+        return mc3_family6(frequency_mhz);
+    }
     const mc3_pll_config_t *best = &PLL_CONFIGS[0];
 
     for (int i = 0; i < sizeof(PLL_CONFIGS) / sizeof(PLL_CONFIGS[0]); i++) {
@@ -430,6 +501,60 @@ static const mc3_pll_config_t *mc3_get_pll_config(float frequency_mhz)
         "Unsupported MC3 frequency %.3f MHz, using nearest supported %.3f MHz",
         frequency_mhz, best->frequency_mhz);
     return best;
+}
+
+float MC3_next_pll_frequency(float above_mhz)
+{
+    if (above_mhz >= MC3_FAMILY6_MIN_MHZ - 0.01f) {
+        int fb = (int)(above_mhz * MC3_FAMILY_RATIO + 0.5f) + 1;
+        return fb <= MC3_FAMILY6_MAX_FBDIV ? (float)fb / MC3_FAMILY_RATIO : 0.0f;
+    }
+    float best = 0.0f;
+    for (int i = 0; i < sizeof(PLL_CONFIGS) / sizeof(PLL_CONFIGS[0]); i++) {
+        float f = PLL_CONFIGS[i].frequency_mhz;
+        if (f > above_mhz + 0.001f && f < MC3_FAMILY6_MIN_MHZ - 0.01f &&
+            (best == 0.0f || f < best)) {
+            best = f;
+        }
+    }
+    return best > 0.0f ? best : MC3_FAMILY6_MIN_MHZ;
+}
+
+float MC3_step_frequency(float from_mhz, int fbdiv_steps)
+{
+    // Inside the /6 family: move by N FBDIV counts (clamped to the family).
+    if (from_mhz >= MC3_FAMILY6_MIN_MHZ - 0.01f) {
+        int fb = (int)(from_mhz * MC3_FAMILY_RATIO + 0.5f) + fbdiv_steps;
+        if (fb > MC3_FAMILY6_MAX_FBDIV) fb = MC3_FAMILY6_MAX_FBDIV;
+        if (fb >= MC3_FAMILY6_MIN_FBDIV) return (float)fb / MC3_FAMILY_RATIO;
+        // below the family: largest legacy entry under the family minimum
+        float best = 0.0f;
+        for (int i = 0; i < sizeof(PLL_CONFIGS) / sizeof(PLL_CONFIGS[0]); i++) {
+            float f = PLL_CONFIGS[i].frequency_mhz;
+            if (f < MC3_FAMILY6_MIN_MHZ - 0.01f && f > best) best = f;
+        }
+        return best;
+    }
+    if (fbdiv_steps > 0) return MC3_next_pll_frequency(from_mhz);
+    float best = 0.0f;
+    for (int i = 0; i < sizeof(PLL_CONFIGS) / sizeof(PLL_CONFIGS[0]); i++) {
+        float f = PLL_CONFIGS[i].frequency_mhz;
+        if (f < from_mhz - 0.001f && f > best) best = f;
+    }
+    return best;
+}
+
+bool MC3_pll_same_divider_family(float a_mhz, float b_mhz)
+{
+    return a_mhz >= MC3_FAMILY6_MIN_MHZ - 0.01f && b_mhz >= MC3_FAMILY6_MIN_MHZ - 0.01f;
+}
+
+float MC3_set_frequency_classic(float frequency)
+{
+    pthread_mutex_lock(&mc3_work_lock);
+    float f = MC3_send_hash_frequency(frequency);
+    pthread_mutex_unlock(&mc3_work_lock);
+    return f;
 }
 
 static uint32_t mc3_pll_config_value(const mc3_pll_config_t *config)
@@ -1250,10 +1375,86 @@ static void mc3_setup_thermal_sensor(void)
     mc3_wait_register(0, MC3_THERMAL_STATUS, 0x00000000, 500);
 }
 
+/*
+ * Per-chip PVT handshake. Conversions are broadcast, but chips further down the
+ * chain receive the command later, so DONE/BUSY must be checked on every chip
+ * before reading DOUT or issuing the next trigger. A chip whose sensor never
+ * completes is reported (STATUS/DONE) and the sensor blocks are re-initialized.
+ */
+static uint8_t mc3_last_thermal_pending = 0;
+static uint8_t mc3_last_voltage_pending = 0;
+static uint32_t mc3_pvt_reinit_count = 0;
+static int64_t mc3_pvt_last_reinit_us = 0;
+static int64_t mc3_pvt_last_stuck_log_us = 0;
+
+static uint8_t mc3_all_chips_mask(void)
+{
+    uint8_t n = mc3_chip_count > 8 ? 8 : mc3_chip_count;
+    return n >= 8 ? 0xFF : (uint8_t)((1U << n) - 1U);
+}
+
+static uint8_t mc3_wait_bits_all(uint32_t reg, uint32_t mask, uint32_t expected,
+                                 uint16_t timeout_ms)
+{
+    uint8_t pending = mc3_all_chips_mask();
+    int iterations = timeout_ms / 10;
+    if (iterations <= 0) iterations = 1;
+    for (int i = 0; i <= iterations && pending; i++) {
+        for (uint8_t chip = 0; chip < 8; chip++) {
+            if (!(pending & (1U << chip))) continue;
+            uint32_t value = 0;
+            if (mc3_read_register(chip, reg, &value) && (value & mask) == expected) {
+                pending &= (uint8_t)~(1U << chip);
+            }
+        }
+        if (pending && i < iterations) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return pending;
+}
+
+static void mc3_log_stuck_sensor(const char *what, uint32_t status_reg,
+                                 uint32_t done_reg, uint8_t pending)
+{
+    int64_t now = esp_timer_get_time();
+    if (now - mc3_pvt_last_stuck_log_us < 10000000) return;
+    mc3_pvt_last_stuck_log_us = now;
+    for (uint8_t chip = 0; chip < 8; chip++) {
+        if (!(pending & (1U << chip))) continue;
+        uint32_t status = 0xFFFFFFFF, done = 0xFFFFFFFF;
+        mc3_read_register(chip, status_reg, &status);
+        mc3_read_register(chip, done_reg, &done);
+        ESP_LOGW(TAG, "MC3 %s sensor stuck on A%u: STATUS=0x%08" PRIX32 " DONE=0x%08" PRIX32,
+            what, chip + 1, status, done);
+    }
+}
+
+static void mc3_setup_vdd_voltage_sensor(void);
+
+static void mc3_pvt_recover(uint8_t thermal_pending, uint8_t voltage_pending)
+{
+    int64_t now = esp_timer_get_time();
+    if (now - mc3_pvt_last_reinit_us < 5000000) return;
+    mc3_pvt_last_reinit_us = now;
+    mc3_pvt_reinit_count++;
+    ESP_LOGW(TAG, "MC3 PVT re-init #%" PRIu32 " (thermal stuck mask 0x%02X, voltage stuck mask 0x%02X)",
+        mc3_pvt_reinit_count, thermal_pending, voltage_pending);
+    mc3_setup_vdd_voltage_sensor();
+    mc3_setup_thermal_sensor();
+}
+
 static bool mc3_trigger_thermal_conversion(void)
 {
+    // Do not start a conversion while any chip still reports BUSY (STATUS bit 0).
+    uint8_t busy = mc3_wait_bits_all(MC3_THERMAL_STATUS, 0x1, 0x0, 50);
     mc3_write_register(0, MC3_THERMAL_COMMAND, 0x88000105, MC3_CHIP_NUM_ALL);
-    return mc3_wait_register(0, MC3_THERMAL_DONE, 0x00000001, 500);
+    uint8_t pending = mc3_wait_bits_all(MC3_THERMAL_DONE, 0x1, 0x1, 500);
+    mc3_last_thermal_pending = pending | busy;
+    if (mc3_last_thermal_pending) {
+        mc3_log_stuck_sensor("thermal", MC3_THERMAL_STATUS, MC3_THERMAL_DONE,
+            mc3_last_thermal_pending);
+    }
+    // Usable if at least one chip completed.
+    return mc3_last_thermal_pending != mc3_all_chips_mask();
 }
 
 static void mc3_setup_vdd_voltage_sensor(void)
@@ -1270,8 +1471,15 @@ static void mc3_setup_vdd_voltage_sensor(void)
 
 static bool mc3_trigger_voltage_conversion(void)
 {
+    uint8_t busy = mc3_wait_bits_all(MC3_VOLTAGE_STATUS, 0x1, 0x0, 50);
     mc3_write_register(0, MC3_VOLTAGE_COMMAND, 0x88000505, MC3_CHIP_NUM_ALL);
-    return mc3_wait_register(0, MC3_VOLTAGE_DONE, 0x00000001, 500);
+    uint8_t pending = mc3_wait_bits_all(MC3_VOLTAGE_DONE, 0x1, 0x1, 500);
+    mc3_last_voltage_pending |= (uint8_t)(pending | busy);
+    if (pending | busy) {
+        mc3_log_stuck_sensor("voltage", MC3_VOLTAGE_STATUS, MC3_VOLTAGE_DONE,
+            (uint8_t)(pending | busy));
+    }
+    return (uint8_t)(pending | busy) != mc3_all_chips_mask();
 }
 
 static bool mc3_run_complete_voltage_sensor_sweep(uint8_t chip_count)
@@ -1283,6 +1491,7 @@ static bool mc3_run_complete_voltage_sensor_sweep(uint8_t chip_count)
      * Reading a DOUT register between triggers also clears the latched DONE
      * indication before the next conversion.
      */
+    mc3_last_voltage_pending = 0;
     for (uint8_t sample = 0; sample < MC3_VOLTAGE_STACK_CHANNEL_COUNT;
          sample++) {
         if (!mc3_trigger_voltage_conversion()) {
@@ -1294,6 +1503,9 @@ static bool mc3_run_complete_voltage_sensor_sweep(uint8_t chip_count)
         }
 
         for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
+            if (mc3_last_voltage_pending & (1U << chip_id)) {
+                continue;  // stuck chip: its DOUT is not fresh
+            }
             uint32_t discarded = 0;
             if (!mc3_read_register(chip_id,
                     mc3_voltage_dout_register(
@@ -1974,6 +2186,140 @@ static float mc3_send_hash_frequency_ping_pong(
     return config->frequency_mhz;
 }
 
+static bool mc3_live_pll_mode = false;
+
+void MC3_set_live_pll_mode(bool enabled)
+{
+    mc3_live_pll_mode = enabled;
+    ESP_LOGW(TAG, "MC3 live PLL mode %s (PLL0_CFG rewritten with PLL enabled and work running)",
+        enabled ? "ENABLED" : "disabled");
+}
+
+/*
+ * Change PLL0 dividers without stopping the PLL or the hashing work: only
+ * PLL0_CFG and ROLLTIME are written; PLL0_EN stays enabled, no GLOBAL_SPD or
+ * WORK_CFG writes. Intended for single-FBDIV-count steps.
+ */
+/*
+ * Per-chip FBDIV trim (live, addressed PLL0_CFG writes; FBDIV-only so it is
+ * the vendor-sanctioned neighbour change). Applied on top of the uniform
+ * broadcast frequency inside the live family; trims of 0 leave the chip on
+ * the broadcast value.
+ */
+static int8_t mc3_chip_trim[MC3_QUALIFICATION_MAX_CHIPS];
+
+void MC3_set_chip_trim(const int8_t *trim, uint8_t count)
+{
+    for (uint8_t i = 0; i < MC3_QUALIFICATION_MAX_CHIPS; i++) {
+        int t = (trim != NULL && i < count) ? trim[i] : 0;
+        if (t > 32) t = 32;
+        if (t < -32) t = -32;
+        mc3_chip_trim[i] = (int8_t)t;
+    }
+}
+
+uint8_t MC3_get_chip_frequencies(float *out, uint8_t max)
+{
+    uint8_t n = mc3_active_frequency_count < max ? mc3_active_frequency_count : max;
+    for (uint8_t i = 0; i < n; i++) out[i] = mc3_active_chip_frequency_mhz[i];
+    return n;
+}
+
+static bool mc3_wait_chip_lock(uint8_t chip_id)
+{
+    int64_t deadline_us = esp_timer_get_time() + (MC3_PLL_LOCK_TIMEOUT_MS * 1000);
+    do {
+        uint32_t pll_en = 0;
+        if (mc3_read_register(chip_id, MC3_PLL0_EN, &pll_en) && (pll_en & MC3_PLL_LOCK_BIT) != 0) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(MC3_PLL_LOCK_POLL_MS));
+    } while (esp_timer_get_time() < deadline_us);
+    return false;
+}
+
+// Caller holds mc3_work_lock and has just set every chip to base_mhz.
+static bool mc3_apply_chip_trims_locked(float base_mhz)
+{
+    bool any = false;
+    for (uint8_t c = 0; c < mc3_chip_count && c < MC3_QUALIFICATION_MAX_CHIPS; c++) {
+        if (mc3_chip_trim[c] != 0) any = true;
+    }
+    if (!any) return true;
+    if (base_mhz < MC3_FAMILY6_MIN_MHZ - 0.01f || base_mhz > MC3_FAMILY6_MAX_MHZ + 0.01f) {
+        ESP_LOGW(TAG, "Chip trim skipped: %.3f MHz is outside the live PLL family", base_mhz);
+        return true;
+    }
+    int base_fb = (int)(base_mhz * MC3_FAMILY_RATIO + 0.5f);
+    for (uint8_t c = 0; c < mc3_chip_count && c < MC3_QUALIFICATION_MAX_CHIPS; c++) {
+        if (mc3_chip_trim[c] == 0) continue;
+        int target_fb = base_fb + mc3_chip_trim[c];
+        if (target_fb < MC3_FAMILY6_MIN_FBDIV) target_fb = MC3_FAMILY6_MIN_FBDIV;
+        if (target_fb > MC3_FAMILY6_MAX_FBDIV) target_fb = MC3_FAMILY6_MAX_FBDIV;
+        // walk in <= 8 FBDIV steps, same as the live ramp
+        int fb = base_fb;
+        while (fb != target_fb) {
+            int d = target_fb - fb;
+            fb += d > 8 ? 8 : (d < -8 ? -8 : d);
+            mc3_pll_config_t cfg = *mc3_family6((float)fb / MC3_FAMILY_RATIO);
+            if (!mc3_write_register(c, MC3_PLL0_CFG, mc3_pll_config_value(&cfg), 0) ||
+                !mc3_write_register(c, MC3_ROLLTIME, mc3_rolltime_for_frequency(cfg.frequency_mhz), 0) ||
+                !mc3_wait_chip_lock(c)) {
+                ESP_LOGE(TAG, "Chip trim: A%u PLL step to %.3f MHz failed", c + 1, cfg.frequency_mhz);
+                return false;
+            }
+            mc3_active_chip_frequency_mhz[c] = cfg.frequency_mhz;
+        }
+        mc3_active_frequency_profile_mixed = true;
+        ESP_LOGI(TAG, "Chip trim A%u: %+d FBDIV -> %.3f MHz (base %.3f)",
+            c + 1, mc3_chip_trim[c], mc3_active_chip_frequency_mhz[c], base_mhz);
+    }
+    return true;
+}
+
+static float mc3_send_hash_frequency_no_stop(float frequency)
+{
+    const mc3_pll_config_t *config = mc3_get_pll_config(frequency);
+    uint32_t pll_config = mc3_pll_config_value(config);
+    uint32_t rolltime = mc3_rolltime_for_frequency(config->frequency_mhz);
+    uint8_t chip_count = mc3_chip_count;
+
+    ESP_LOGI(TAG, "Live PLL0 change (no stop) to %.3f MHz", config->frequency_mhz);
+    if (!mc3_write_register(0, MC3_PLL0_CFG, pll_config, MC3_CHIP_NUM_ALL) ||
+        !mc3_write_register(0, MC3_ROLLTIME, rolltime, MC3_CHIP_NUM_ALL)) {
+        ESP_LOGE(TAG, "Failed live PLL0 write for %.3f MHz", config->frequency_mhz);
+        return 0.0f;
+    }
+    int64_t deadline_us = esp_timer_get_time() + (MC3_PLL_LOCK_TIMEOUT_MS * 1000);
+    bool all_locked = false;
+    do {
+        all_locked = true;
+        for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
+            uint32_t pll_en = 0;
+            if (!(mc3_read_register(chip_id, MC3_PLL0_EN, &pll_en) &&
+                  (pll_en & MC3_PLL_LOCK_BIT) != 0)) {
+                all_locked = false;
+            }
+        }
+        if (!all_locked) vTaskDelay(pdMS_TO_TICKS(MC3_PLL_LOCK_POLL_MS));
+    } while (!all_locked && esp_timer_get_time() < deadline_us);
+    if (!all_locked) {
+        ESP_LOGE(TAG, "Live PLL0 change: lock not confirmed at %.3f MHz", config->frequency_mhz);
+        return 0.0f;
+    }
+    mc3_active_uniform_pll_id = 0;
+    mc3_set_active_uniform_frequency(config->frequency_mhz);
+    return config->frequency_mhz;
+}
+
+float MC3_set_frequency_live(float frequency)
+{
+    pthread_mutex_lock(&mc3_work_lock);
+    float f = mc3_send_hash_frequency_no_stop(frequency);
+    pthread_mutex_unlock(&mc3_work_lock);
+    return f;
+}
+
 float MC3_send_hash_frequency(float frequency)
 {
     const mc3_pll_config_t *config = mc3_get_pll_config(frequency);
@@ -1989,6 +2335,8 @@ float MC3_send_hash_frequency(float frequency)
         // avoid a second command/response interval while PLL0 is stopped.
         !mc3_write_register_pair(0, MC3_PLL0_CFG, pll_config,
             MC3_PLL0_ENABLE, MC3_CHIP_NUM_ALL) ||
+        // Vendor guidance: wait for PLL lock before ungating the cores (EN=3).
+        !mc3_wait_pll_lock_all(MC3_PLL_LOCK_TIMEOUT_MS) ||
         !mc3_write_register(0, MC3_PLL0_EN, MC3_DEFAULT_PLL0_ENABLE, MC3_CHIP_NUM_ALL) ||
         !mc3_write_register(0, MC3_ROLLTIME, rolltime, MC3_CHIP_NUM_ALL)) {
         ESP_LOGE(TAG, "Failed writing MC3 PLL configuration for %.3f MHz",
@@ -2410,7 +2758,15 @@ bool MC3_qualify_frequency(void *pvParameters, float frequency,
     bool can_transition_live = mc3_ping_pong_pll_experiment_enabled &&
         mc3_active_frequency_count == mc3_chip_count &&
         !mc3_active_frequency_profile_mixed;
-    if (can_transition_live) {
+    if (mc3_live_pll_mode) {
+        result.frequency_mhz = mc3_send_hash_frequency_no_stop(frequency);
+        if (result.frequency_mhz <= 0.0f ||
+            !mc3_apply_chip_trims_locked(result.frequency_mhz)) {
+            goto done;
+        }
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency =
+            result.frequency_mhz;
+    } else if (can_transition_live) {
         float current_frequency_mhz = mc3_active_chip_frequency_mhz[0];
         float frequency_delta_mhz = current_frequency_mhz >
                 config->frequency_mhz
@@ -2461,7 +2817,9 @@ bool MC3_qualify_frequency(void *pvParameters, float frequency,
 
     result.chip_count = mc3_chip_count;
     for (uint8_t chip_id = 0; chip_id < result.chip_count; chip_id++) {
-        result.chip_frequency_mhz[chip_id] = result.frequency_mhz;
+        result.chip_frequency_mhz[chip_id] =
+            (chip_id < mc3_active_frequency_count && mc3_active_chip_frequency_mhz[chip_id] > 0.0f)
+                ? mc3_active_chip_frequency_mhz[chip_id] : result.frequency_mhz;
         double hashrate_ghs = 0.0;
         if (!mc3_read_spdlog_chip(GLOBAL_STATE, chip_id,
                 &result.passed[chip_id], &result.failed[chip_id], &hashrate_ghs)) {
@@ -2778,18 +3136,27 @@ uint8_t MC3_read_temperatures(float *temps, size_t max_temps)
         chip_count = max_temps;
     }
 
+    pthread_mutex_lock(&mc3_voltage_sensor_lock);
     if (!mc3_trigger_thermal_conversion()) {
+        mc3_pvt_recover(mc3_last_thermal_pending, 0);
+        pthread_mutex_unlock(&mc3_voltage_sensor_lock);
         return 0;
     }
 
     for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
         uint32_t raw = 0;
-        if (mc3_read_register(chip_id, MC3_THERMAL_DOUT, &raw)) {
+        if (mc3_last_thermal_pending & (1U << chip_id)) {
+            temps[chip_id] = -1000.0f;  // conversion did not complete on this chip
+        } else if (mc3_read_register(chip_id, MC3_THERMAL_DOUT, &raw)) {
             temps[chip_id] = mc3_temperature_from_dout(raw);
         } else {
             temps[chip_id] = -1.0f;
         }
     }
+    if (mc3_last_thermal_pending) {
+        mc3_pvt_recover(mc3_last_thermal_pending, 0);
+    }
+    pthread_mutex_unlock(&mc3_voltage_sensor_lock);
 
     return chip_count;
 }
@@ -2807,11 +3174,16 @@ uint8_t MC3_read_vdd_voltages(float *voltages_mv, size_t max_voltages)
 
     pthread_mutex_lock(&mc3_voltage_sensor_lock);
     if (!mc3_run_complete_voltage_sensor_sweep(chip_count)) {
+        mc3_pvt_recover(0, mc3_last_voltage_pending ? mc3_last_voltage_pending : mc3_all_chips_mask());
         pthread_mutex_unlock(&mc3_voltage_sensor_lock);
         return 0;
     }
 
     for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
+        if (mc3_last_voltage_pending & (1U << chip_id)) {
+            voltages_mv[chip_id] = -1.0f;
+            continue;
+        }
         uint32_t raw_a = 0;
         uint32_t raw_b = 0;
         bool read_a = mc3_read_register(chip_id, mc3_voltage_dout_register(MC3_VOLTAGE_VDD_CHANNEL_A), &raw_a);
@@ -2825,6 +3197,9 @@ uint8_t MC3_read_vdd_voltages(float *voltages_mv, size_t max_voltages)
         }
     }
 
+    if (mc3_last_voltage_pending) {
+        mc3_pvt_recover(0, mc3_last_voltage_pending);
+    }
     pthread_mutex_unlock(&mc3_voltage_sensor_lock);
     return chip_count;
 }
@@ -2843,12 +3218,16 @@ uint8_t MC3_read_pvt_voltages(mc3_pvt_voltage_reading_t *readings,
 
     pthread_mutex_lock(&mc3_voltage_sensor_lock);
     if (!mc3_run_complete_voltage_sensor_sweep(chip_count)) {
+        mc3_pvt_recover(0, mc3_last_voltage_pending ? mc3_last_voltage_pending : mc3_all_chips_mask());
         pthread_mutex_unlock(&mc3_voltage_sensor_lock);
         return 0;
     }
 
     memset(readings, 0, sizeof(*readings) * chip_count);
     for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
+        if (mc3_last_voltage_pending & (1U << chip_id)) {
+            continue;  // stuck sensor: leave channels invalid
+        }
         for (uint8_t channel = MC3_VOLTAGE_STACK_CHANNEL_FIRST;
              channel <= MC3_VOLTAGE_STACK_CHANNEL_LAST; channel++) {
             uint32_t raw = 0;
@@ -2867,6 +3246,9 @@ uint8_t MC3_read_pvt_voltages(mc3_pvt_voltage_reading_t *readings,
         }
     }
 
+    if (mc3_last_voltage_pending) {
+        mc3_pvt_recover(0, mc3_last_voltage_pending);
+    }
     pthread_mutex_unlock(&mc3_voltage_sensor_lock);
     return chip_count;
 }

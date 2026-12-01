@@ -1,9 +1,11 @@
+#include <stdlib.h>
 #include "asic_init.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "asic.h"
@@ -14,6 +16,7 @@
 #include "device_config.h"
 #include "nvs_config.h"
 #include "vcore.h"
+#include "power.h"
 #include "TPS546.h"
 #include "driver/gpio.h"
 
@@ -284,22 +287,15 @@ static bool proto_is_400_or_425_uniform_profile(
         return false;
     }
 
-    bool diagnostic_frequency =
-        (result->frequency_mhz >= 399.9f && result->frequency_mhz <= 400.1f) ||
-        (result->frequency_mhz >= 424.9f && result->frequency_mhz <= 425.1f);
+    // Log PVT taps and per-domain counters for every uniform step >= 400 MHz
+    // so a failing step (e.g. 475 MHz) shows which internal domain dropped.
+    bool diagnostic_frequency = result->frequency_mhz >= 399.9f;
     if (!diagnostic_frequency) {
         return false;
     }
 
-    for (uint8_t chip_id = 0; chip_id < result->chip_count; chip_id++) {
-        float delta_mhz = result->chip_frequency_mhz[chip_id] >
-                result->frequency_mhz
-            ? result->chip_frequency_mhz[chip_id] - result->frequency_mhz
-            : result->frequency_mhz - result->chip_frequency_mhz[chip_id];
-        if (delta_mhz > 0.01f) {
-            return false;
-        }
-    }
+    // Per-chip trims make the profile non-uniform; the per-domain math below
+    // already uses each chip's own frequency, so diagnose those steps too.
     return true;
 }
 
@@ -313,8 +309,8 @@ static float proto_pvt_average(const mc3_pvt_voltage_reading_t *reading,
     return sum_mv / count;
 }
 
-static void log_proto_pvt_stack_voltages(const char *profile,
-                                         uint8_t expected_chip_count)
+void log_proto_pvt_stack_voltages(GlobalState *GLOBAL_STATE, const char *profile,
+                                  uint8_t expected_chip_count)
 {
     static const uint8_t required_channels[] = {
         4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -333,6 +329,8 @@ static void log_proto_pvt_stack_voltages(const char *profile,
         ESP_LOGE(TAG, "MC3 PVT %s: conversion unavailable", profile);
         return;
     }
+    PowerManagementModule *pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
+    pm->asic_domain_count = chip_count > MAX_ASIC_TEMPS ? MAX_ASIC_TEMPS : chip_count;
     if (chip_count != expected_chip_count) {
         ESP_LOGW(TAG, "MC3 PVT %s: read %u ASICs, expected %u",
             profile, chip_count, expected_chip_count);
@@ -340,7 +338,7 @@ static void log_proto_pvt_stack_voltages(const char *profile,
 
     for (uint8_t chip_id = 0; chip_id < chip_count; chip_id++) {
         const mc3_pvt_voltage_reading_t *reading = &readings[chip_id];
-        ESP_LOGW(TAG,
+        ESP_LOGD(TAG,
             "MC3 PVT %s A%u sensors mV: VSS4=%.1f VSS5=%.1f VSS6=%.1f VSS15=%.1f I1[7]=%.1f I1[8]=%.1f I2[9]=%.1f I2[10]=%.1f I3[11]=%.1f I3[12]=%.1f VDD[13]=%.1f VDD[14]=%.1f valid=0x%04X",
             profile, chip_id + 1,
             reading->channel_mv[4], reading->channel_mv[5],
@@ -371,6 +369,9 @@ static void log_proto_pvt_stack_voltages(const char *profile,
             ESP_LOGE(TAG,
                 "MC3 PVT %s A%u: missing sensor channel(s) %s; domain voltages not calculated",
                 profile, chip_id + 1, missing);
+            if (chip_id < MAX_ASIC_TEMPS) {
+                memset(pm->asic_domain_mv[chip_id], 0, sizeof(pm->asic_domain_mv[chip_id]));
+            }
             continue;
         }
 
@@ -390,6 +391,14 @@ static void log_proto_pvt_stack_voltages(const char *profile,
             vddi3_mv, vdd_mv, vddi1_mv - vss_mv,
             vddi2_mv - vddi1_mv, vddi3_mv - vddi2_mv,
             vdd_mv - vddi3_mv, vdd_mv - vss_mv);
+        if (chip_id < MAX_ASIC_TEMPS) {
+            // A dead sensor block reads raw 0 on every tap (negative VSS); publish 0.
+            bool sane = vss_mv > -50.0f && vdd_mv > 100.0f;
+            pm->asic_domain_mv[chip_id][0] = sane ? vddi1_mv - vss_mv : 0.0f;
+            pm->asic_domain_mv[chip_id][1] = sane ? vddi2_mv - vddi1_mv : 0.0f;
+            pm->asic_domain_mv[chip_id][2] = sane ? vddi3_mv - vddi2_mv : 0.0f;
+            pm->asic_domain_mv[chip_id][3] = sane ? vdd_mv - vddi3_mv : 0.0f;
+        }
     }
 }
 
@@ -496,13 +505,29 @@ static bool evaluate_proto_qualification(GlobalState *GLOBAL_STATE,
     }
 
     if (proto_is_400_or_425_uniform_profile(result)) {
-        log_proto_pvt_stack_voltages(profile, result->chip_count);
+        log_proto_pvt_stack_voltages(GLOBAL_STATE, profile, result->chip_count);
         for (uint8_t chip_id = 0; chip_id < result->chip_count; chip_id++) {
-            if (!log_proto_internal_domain_summary(
-                    profile, chip_id, result->passed[chip_id], NULL)) {
+            mc3_core_domain_summary_t dsum = {0};
+            bool have_summary = log_proto_internal_domain_summary(
+                profile, chip_id, result->passed[chip_id], &dsum);
+            if (!have_summary) {
                 ESP_LOGE(TAG,
                     "MC3 internal-domain diagnostic %s A%u unavailable",
                     profile, chip_id + 1);
+            } else if (chip_id < MAX_ASIC_TEMPS && dsum.core_pass_sum > 0) {
+                float chip_freq = result->chip_frequency_mhz[chip_id] > 0.0f
+                    ? result->chip_frequency_mhz[chip_id] : result->frequency_mhz;
+                float chip_ideal = chip_freq *
+                    GLOBAL_STATE->DEVICE_CONFIG.family.asic.small_core_count / 1000.0f;
+                float chip_pct = chip_ideal > 0.0f
+                    ? result->hashrate_ghs[chip_id] * 100.0f / chip_ideal : 0.0f;
+                for (int d = 0; d < 4; d++) {
+                    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.asic_domain_pct[chip_id][d] =
+                        chip_pct * (float)dsum.domain_pass[d] * 4.0f / (float)dsum.core_pass_sum;
+                }
+                if (chip_id + 1 > GLOBAL_STATE->POWER_MANAGEMENT_MODULE.asic_domain_pct_count) {
+                    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.asic_domain_pct_count = chip_id + 1;
+                }
             }
         }
     }
@@ -525,6 +550,29 @@ static bool evaluate_proto_qualification(GlobalState *GLOBAL_STATE,
                 ? total_frequency_mhz / result->chip_count
                 : 0.0f,
         };
+    }
+    {
+        PowerManagementModule *pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
+        pm->qual_frequency = result->frequency_mhz;
+        pm->qual_throughput = throughput_percent;
+        pm->qual_min_chip = min_chip_throughput_percent;
+        pm->qual_balance_mv = (int16_t)domain_delta_mv;
+        snprintf(pm->qual_status, sizeof(pm->qual_status), "%s", accepted ? "PASS" : "REJECT");
+        pm->actual_frequency = result->frequency_mhz;
+        GLOBAL_STATE->SYSTEM_MODULE.current_hashrate = result->total_hashrate_ghs;
+        Power_get_output(GLOBAL_STATE, &pm->power, &pm->current);
+        if (domains_valid && GLOBAL_STATE->DEVICE_CONFIG.domain_voltage_sense) {
+            pm->domain_voltages[0] = lower_domain_mv;
+            pm->domain_voltages[1] = upper_domain_mv;
+            pm->domain_voltage_count = 2;
+        }
+        uint8_t n = result->chip_count > MAX_ASIC_TEMPS ? MAX_ASIC_TEMPS : result->chip_count;
+        float vdd[PROTO_MAX_VDD_READINGS] = {0};
+        uint8_t vc = MC3_read_vdd_voltages(vdd, PROTO_MAX_VDD_READINGS);
+        for (uint8_t i = 0; i < n && i < vc; i++) {
+            pm->asic_voltages[i] = vdd[i] > 0.0f ? vdd[i] : 0.0f;
+        }
+        if (vc > 0) pm->asic_voltage_count = n < vc ? n : vc;
     }
     ESP_LOGI(TAG,
         "Proto qualification %s: total=%.2f/%.2f GH/s throughput=%.2f%% min_chip=%.2f%% min_pass=%.2f%% balance=%d mV => %s",
@@ -573,6 +621,51 @@ static bool proto_balance_candidate_is_better(
     return candidate->average_frequency_mhz > best->average_frequency_mhz;
 }
 
+#define PROTO_QUALIFICATION_ABORT_TEMP_C 85.0f
+static bool proto_qualification_overtemp = false;
+
+static void log_proto_qualification_temperatures(GlobalState *GLOBAL_STATE, float frequency_mhz)
+{
+    float temps[PROTO_MAX_VDD_READINGS] = {0};
+    uint8_t count = MC3_read_temperatures(temps, PROTO_MAX_VDD_READINGS);
+    if (count == 0) {
+        ESP_LOGW(TAG, "Proto qualification %.0fMHz temps: unavailable", frequency_mhz);
+        return;
+    }
+    char text[96] = {0};
+    size_t used = 0;
+    float max_c = -1000.0f;
+    for (uint8_t i = 0; i < count && used < sizeof(text); i++) {
+        bool valid = temps[i] > -40.0f && temps[i] < 150.0f;
+        int written = valid
+            ? snprintf(text + used, sizeof(text) - used, "%sA%u=%.1f", i ? " " : "", i + 1, temps[i])
+            : snprintf(text + used, sizeof(text) - used, "%sA%u=invalid(%.1f)", i ? " " : "", i + 1, temps[i]);
+        if (written < 0 || (size_t)written >= sizeof(text) - used) {
+            break;
+        }
+        used += (size_t)written;
+        if (valid && temps[i] > max_c) {
+            max_c = temps[i];
+        }
+    }
+    ESP_LOGI(TAG, "Proto qualification %.0fMHz temps C: %s max=%.1f", frequency_mhz, text, max_c);
+    PowerManagementModule *pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
+    uint8_t n = count > MAX_ASIC_TEMPS ? MAX_ASIC_TEMPS : count;
+    for (uint8_t i = 0; i < n; i++) {
+        bool valid = temps[i] > -40.0f && temps[i] < 150.0f;
+        pm->asic_temps[i] = valid ? temps[i] : 0.0f;
+    }
+    pm->asic_temp_count = n;
+    if (max_c > 0.0f) {
+        pm->chip_temp_avg = max_c;
+    }
+    if (max_c >= PROTO_QUALIFICATION_ABORT_TEMP_C) {
+        ESP_LOGE(TAG, "Proto qualification over-temperature: %.1f C >= %.1f C; aborting startup",
+            max_c, PROTO_QUALIFICATION_ABORT_TEMP_C);
+        proto_qualification_overtemp = true;
+    }
+}
+
 static bool qualify_proto_frequency_step(GlobalState *GLOBAL_STATE, float frequency_mhz,
                                          mc3_qualification_result_t *result)
 {
@@ -580,6 +673,7 @@ static bool qualify_proto_frequency_step(GlobalState *GLOBAL_STATE, float freque
         ESP_LOGE(TAG, "Proto qualification communication failed at %.0f MHz", frequency_mhz);
         return false;
     }
+    log_proto_qualification_temperatures(GLOBAL_STATE, frequency_mhz);
 
     char profile[24];
     snprintf(profile, sizeof(profile), "%.3fMHz", result->frequency_mhz);
@@ -1394,7 +1488,7 @@ static bool capture_proto_addressed_d2_profile(GlobalState *GLOBAL_STATE,
     // Uniform 400/425 MHz profiles are logged by the common evaluator. Mixed
     // profiles need an explicit PVT and per-core snapshot here.
     if (!proto_is_400_or_425_uniform_profile(&result)) {
-        log_proto_pvt_stack_voltages(profile, result.chip_count);
+        log_proto_pvt_stack_voltages(GLOBAL_STATE, profile, result.chip_count);
         for (uint8_t chip_id = 0; chip_id < result.chip_count; chip_id++) {
             if (!log_proto_internal_domain_summary(
                     profile, chip_id, result.passed[chip_id], NULL)) {
@@ -1520,7 +1614,7 @@ static bool capture_proto_clean_all_profile(GlobalState *GLOBAL_STATE,
     bool common_evaluator_logged_details =
         proto_is_400_or_425_uniform_profile(&result);
     if (!common_evaluator_logged_details) {
-        log_proto_pvt_stack_voltages(profile, result.chip_count);
+        log_proto_pvt_stack_voltages(GLOBAL_STATE, profile, result.chip_count);
     }
     if (domain_collapsed_out != NULL ||
         !common_evaluator_logged_details) {
@@ -2244,7 +2338,41 @@ static bool ramp_proto_balanced_frequency_profile(
     return true;
 }
 
+static bool proto_ramp_aborted_overtemp = false;
+
+static bool qualify_proto_frequency_ramp_from(GlobalState *GLOBAL_STATE,
+                                              float start_frequency_mhz,
+                                              float initial_last_good_mhz);
+
+static void proto_load_chip_trim(void);
+static bool qualify_proto_fast_live_ramp(GlobalState *GLOBAL_STATE,
+                                         float current_mhz);
+
 static bool qualify_proto_frequency_ramp(GlobalState *GLOBAL_STATE)
+{
+    // Qualify the 100 MHz baseline with the normal (stop/start) method, then
+    // ramp live without interrupting the chips' current draw.
+    return qualify_proto_frequency_ramp_from(GLOBAL_STATE,
+        MC3_STARTUP_FREQUENCY_MHZ, 0);
+}
+
+static bool qualify_proto_frequency_ramp_from_inner(GlobalState *GLOBAL_STATE,
+                                                    float start_frequency_mhz,
+                                                    float initial_last_good_mhz);
+
+static bool qualify_proto_frequency_ramp_from(GlobalState *GLOBAL_STATE,
+                                              float start_frequency_mhz,
+                                              float initial_last_good_mhz)
+{
+    bool ok = qualify_proto_frequency_ramp_from_inner(GLOBAL_STATE,
+        start_frequency_mhz, initial_last_good_mhz);
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active = 0;
+    return ok;
+}
+
+static bool qualify_proto_frequency_ramp_from_inner(GlobalState *GLOBAL_STATE,
+                                                    float start_frequency_mhz,
+                                                    float initial_last_good_mhz)
 {
     float requested_frequency_mhz = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
     uint16_t target_frequency_mhz = (uint16_t)(requested_frequency_mhz + 12.5f);
@@ -2265,17 +2393,44 @@ static bool qualify_proto_frequency_ramp(GlobalState *GLOBAL_STATE)
         target_frequency_mhz = 425;
     }
 
+    if (start_frequency_mhz > target_frequency_mhz) {
+        start_frequency_mhz = target_frequency_mhz;
+    }
+    if (initial_last_good_mhz <= 0.0f && start_frequency_mhz <= MC3_STARTUP_FREQUENCY_MHZ + 0.5f &&
+        target_frequency_mhz > MC3_STARTUP_FREQUENCY_MHZ) {
+        // Boot: qualify the 100 MHz baseline, then fast live ramp to target.
+        // Choose the live PLL family now so any divider switch happens during
+        // the low-load climb, never under full load.
+        MC3_select_pll_family(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value);
+        proto_load_chip_trim();
+        mc3_qualification_result_t base = {0};
+        proto_ramp_aborted_overtemp = false;
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active = 1;
+        if (!qualify_proto_frequency_step(GLOBAL_STATE, MC3_STARTUP_FREQUENCY_MHZ, &base)) {
+            ESP_LOGE(TAG, "Proto failed its baseline %u MHz qualification", MC3_STARTUP_FREQUENCY_MHZ);
+            return false;
+        }
+        return qualify_proto_fast_live_ramp(GLOBAL_STATE, MC3_STARTUP_FREQUENCY_MHZ);
+    }
     ESP_LOGI(TAG,
-        "Starting Proto qualification ramp from %u to %u MHz in %u MHz steps",
-        MC3_STARTUP_FREQUENCY_MHZ, target_frequency_mhz, PROTO_FREQUENCY_STEP_MHZ);
+        "Starting Proto qualification ramp from %.3f to %u MHz in PLL-table steps (last good %.3f MHz)",
+        start_frequency_mhz, target_frequency_mhz, initial_last_good_mhz);
 
-    uint16_t last_good_frequency_mhz = 0;
-    for (uint16_t frequency_mhz = MC3_STARTUP_FREQUENCY_MHZ;
-         frequency_mhz <= target_frequency_mhz;
-         frequency_mhz += PROTO_FREQUENCY_STEP_MHZ) {
+    proto_ramp_aborted_overtemp = false;
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active = 1;
+    float last_good_frequency_mhz = initial_last_good_mhz;
+    // Smallest available steps: walk every PLL table entry up to the target.
+    for (float frequency_mhz = start_frequency_mhz;
+         frequency_mhz > 0.0f && frequency_mhz <= target_frequency_mhz + 0.001f;
+         frequency_mhz = MC3_next_pll_frequency(frequency_mhz)) {
         mc3_qualification_result_t result = {0};
         bool qualified = qualify_proto_frequency_step(
             GLOBAL_STATE, frequency_mhz, &result);
+        if (proto_qualification_overtemp) {
+            proto_qualification_overtemp = false;
+            proto_ramp_aborted_overtemp = true;
+            return false;
+        }
         bool diagnostic_completed = false;
         if (PROTO_RUN_425_REJECT_DIAGNOSTIC_HOLD &&
             !proto_load_release_diagnostic_ran_this_boot &&
@@ -2287,7 +2442,7 @@ static bool qualify_proto_frequency_ramp(GlobalState *GLOBAL_STATE)
         }
 
         if (!qualified || diagnostic_completed) {
-            if (last_good_frequency_mhz == 0) {
+            if (last_good_frequency_mhz <= 0.0f) {
                 ESP_LOGE(TAG, "Proto failed its baseline %u MHz qualification",
                     MC3_STARTUP_FREQUENCY_MHZ);
                 return false;
@@ -2327,17 +2482,17 @@ static bool qualify_proto_frequency_ramp(GlobalState *GLOBAL_STATE)
 
             if (diagnostic_completed) {
                 ESP_LOGW(TAG,
-                    "LOAD RELEASE diagnostic complete at %u MHz; restoring last-qualified %u MHz",
+                    "LOAD RELEASE diagnostic complete at %.3f MHz; restoring last-qualified %.3f MHz",
                     frequency_mhz, last_good_frequency_mhz);
             } else {
                 ESP_LOGW(TAG,
-                    "Proto rejected %u MHz; rolling back to last-qualified %u MHz",
+                    "Proto rejected %.3f MHz; rolling back to last-qualified %.3f MHz",
                     frequency_mhz, last_good_frequency_mhz);
             }
             mc3_qualification_result_t rollback_result = {0};
             if (!qualify_proto_frequency_step(
                     GLOBAL_STATE, last_good_frequency_mhz, &rollback_result)) {
-                ESP_LOGE(TAG, "Proto rollback qualification failed at %u MHz",
+                ESP_LOGE(TAG, "Proto rollback qualification failed at %.3f MHz",
                     last_good_frequency_mhz);
                 return false;
             }
@@ -2349,18 +2504,66 @@ static bool qualify_proto_frequency_ramp(GlobalState *GLOBAL_STATE)
                 GLOBAL_STATE->DEVICE_CONFIG.family.asic_count / 1000.0f;
             nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, last_good_frequency_mhz);
             ESP_LOGW(TAG,
-                "Persisted safe Proto frequency %u MHz instead of requested %.0f MHz",
+                "Persisted safe Proto frequency %.3f MHz instead of requested %.0f MHz",
                 last_good_frequency_mhz, requested_frequency_mhz);
             return true;
         }
-        last_good_frequency_mhz = (uint16_t)(result.frequency_mhz + 0.5f);
+        last_good_frequency_mhz = result.frequency_mhz;
     }
 
-    ESP_LOGI(TAG, "Proto qualified through %u MHz", last_good_frequency_mhz);
+    ESP_LOGI(TAG, "Proto qualified through %.3f MHz", last_good_frequency_mhz);
     return true;
 }
 
+static uint8_t asic_initialize_inner(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32_t stabilization_delay_ms);
+
+static bool proto_chain_detected = false;
+
+static void proto_power_off_and_drain(GlobalState *GLOBAL_STATE, uint32_t hold_off_ms)
+{
+    GLOBAL_STATE->ASIC_initalized = false;
+    asic_prepare_power(GLOBAL_STATE);
+    VCORE_set_voltage(GLOBAL_STATE, 0.0f);
+    int64_t start_us = esp_timer_get_time();
+    int16_t stack_mv = VCORE_get_regulator_voltage_mv(GLOBAL_STATE);
+    while ((stack_mv < 0 || stack_mv > 100) &&
+           esp_timer_get_time() - start_us < 10000000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        stack_mv = VCORE_get_regulator_voltage_mv(GLOBAL_STATE);
+    }
+    ESP_LOGW(TAG, "Proto stack drained to %d mV; holding power off for %lu ms",
+        stack_mv, (unsigned long)hold_off_ms);
+    vTaskDelay(pdMS_TO_TICKS(hold_off_ms));
+}
+
 uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32_t stabilization_delay_ms)
+{
+    uint8_t chip_count = 0;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        proto_chain_detected = false;
+        chip_count = asic_initialize_inner(GLOBAL_STATE, mode, stabilization_delay_ms);
+        if (chip_count > 0 || GLOBAL_STATE->DEVICE_CONFIG.family.id != PROTO ||
+            proto_chain_detected || attempt == 3) {
+            break;
+        }
+        // The MC3 chain never answered: full power-off, drain, longer hold-off, retry.
+        ESP_LOGW(TAG, "Proto chain did not respond (attempt %d/3); power-cycling before retry", attempt);
+        proto_power_off_and_drain(GLOBAL_STATE, 3000);
+        SERIAL_clear_buffer();
+    }
+    if (chip_count == 0 && GLOBAL_STATE->DEVICE_CONFIG.family.id == PROTO) {
+        // A failed Proto bring-up must not leave the series stack energized:
+        // unclocked/unresponsive ASICs do not share the stack voltage evenly
+        // (observed 561/1366 mV halves at a 1.92 V command).
+        ESP_LOGE(TAG, "Proto ASIC initialization failed; removing VDDIO and Vcore");
+        GLOBAL_STATE->ASIC_initalized = false;
+        asic_prepare_power(GLOBAL_STATE);
+        VCORE_set_voltage(GLOBAL_STATE, 0.0f);
+    }
+    return chip_count;
+}
+
+static uint8_t asic_initialize_inner(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32_t stabilization_delay_ms)
 {
     const char *mode_str = (mode == ASIC_INIT_COLD_BOOT) ? "cold boot" : "recovery";
     ESP_LOGI(TAG, "Starting ASIC initialization (%s mode)", mode_str);
@@ -2470,6 +2673,7 @@ uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32
         return 0;
     }
 
+    proto_chain_detected = true;
     if (is_proto_mc3) {
         if (!MC3_start_qualification_work(GLOBAL_STATE)) {
             GLOBAL_STATE->SYSTEM_MODULE.asic_status = "Proto qualification work failed";
@@ -2555,4 +2759,152 @@ uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32
 
     ESP_LOGI(TAG, "ASIC initialized successfully with %d chip(s) (%s mode)", chip_count, mode_str);
     return chip_count;
+}
+
+
+// Per-chip FBDIV trim from settings ("0,0,-2,0"): applied live by the MC3
+// driver on top of the uniform frequency during every live qualification.
+static void proto_load_chip_trim(void)
+{
+    int8_t trim[8] = {0};
+    uint8_t n = 0;
+    char *str = nvs_config_get_string(NVS_CONFIG_PROTO_CHIP_TRIM);
+    if (str != NULL) {
+        char *p = str;
+        while (*p && n < 8) {
+            char *end = NULL;
+            long v = strtol(p, &end, 10);
+            if (end == p) { p++; continue; }
+            trim[n++] = (int8_t)(v > 32 ? 32 : (v < -32 ? -32 : v));
+            p = end;
+        }
+        free(str);
+    }
+    MC3_set_chip_trim(trim, n);
+}
+
+int asic_proto_retarget_frequency(GlobalState *GLOBAL_STATE, float current_frequency_mhz)
+{
+    proto_load_chip_trim();
+    // Live retarget for an already-qualified, powered Proto chain: no power
+    // cycle and no restart from 100 MHz. Caller must have paused job dispatch
+    // and set POWER_MANAGEMENT_MODULE.frequency_value to the new target.
+    float target_mhz = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
+    float start_mhz;
+    float last_good_mhz;
+    if (target_mhz > current_frequency_mhz + 0.001f) {
+        start_mhz = MC3_next_pll_frequency(current_frequency_mhz);
+        last_good_mhz = current_frequency_mhz;
+    } else {
+        start_mhz = target_mhz;
+        last_good_mhz = 0.0f;
+    }
+    ESP_LOGI(TAG, "Proto live retarget %.3f -> %.3f MHz without power cycle",
+        current_frequency_mhz, target_mhz);
+
+    // Put known qualification work on the chips once, at the current
+    // (already-qualified) frequency, then step the PLL live without stopping
+    // the PLL or the work so the chips' current draw is not interrupted.
+    bool ok = MC3_start_qualification_work(GLOBAL_STATE);
+    if (ok && MC3_pll_family_for(target_mhz) != MC3_active_pll_family()) {
+        // Divider-family change: walk down live to 100 MHz (minimum load),
+        // switch family there, then climb back as the boot ramp does.
+        ESP_LOGW(TAG, "Proto retarget needs PLL family /%d -> /%d; switching at %u MHz",
+            MC3_active_pll_family(), MC3_pll_family_for(target_mhz), MC3_STARTUP_FREQUENCY_MHZ);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = MC3_STARTUP_FREQUENCY_MHZ;
+        ok = qualify_proto_fast_live_ramp(GLOBAL_STATE, current_frequency_mhz);
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = target_mhz;
+        if (ok) {
+            MC3_select_pll_family(target_mhz);
+            ok = qualify_proto_fast_live_ramp(GLOBAL_STATE, MC3_STARTUP_FREQUENCY_MHZ);
+        }
+    } else if (ok) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        ok = qualify_proto_fast_live_ramp(GLOBAL_STATE, current_frequency_mhz);
+        (void)start_mhz; (void)last_good_mhz;
+    }
+    if (!ok) {
+        return proto_ramp_aborted_overtemp ? -1 : 0;
+    }
+    SERIAL_clear_buffer();
+    return 1;
+}
+
+static bool qualify_proto_fast_live_ramp(GlobalState *GLOBAL_STATE, float current_mhz)
+{
+    float target = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value;
+    uint16_t dwell_ms = nvs_config_get_u16(NVS_CONFIG_PROTO_RAMP_DWELL_MS);
+    int step_fb = nvs_config_get_u16(NVS_CONFIG_PROTO_RAMP_STEP_FBDIV);
+    if (step_fb < 1) step_fb = 1;
+    // rampMode 0 = live no-stop PLL0_CFG rewrite; 1 = classic stop/restart
+    // (GLOBAL_SPD, PLL0_EN=0, CFG, lock, EN=3) on every step, for comparison.
+    bool classic_mode = nvs_config_get_u16(NVS_CONFIG_PROTO_RAMP_MODE) == 1;
+    int64_t t0 = esp_timer_get_time();
+    int steps = 0;
+    float f = current_mhz;
+    bool up = target > current_mhz;
+    ESP_LOGI(TAG, "Proto FAST %s ramp %.3f -> %.3f MHz (dwell %u ms, %d FBDIV/step)",
+        classic_mode ? "CLASSIC stop/restart" : "live", current_mhz, target, dwell_ms, step_fb);
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active = 1;
+    while (up ? (f < target - 0.001f) : (f > target + 0.001f)) {
+        float next = MC3_step_frequency(f, up ? step_fb : -step_fb);
+        if (next <= 0.0f) break;
+        if (up && next > target) next = target;
+        if (!up && next < target) next = target;
+        // Live FBDIV-only steps inside the /6 family; divider-family changes
+        // (only below 333 MHz, low load) use the classic sequence.
+        bool live = !classic_mode && MC3_pll_same_divider_family(f, next);
+        float got = live ? MC3_set_frequency_live(next) : MC3_set_frequency_classic(next);
+        if (!live && !classic_mode) {
+            ESP_LOGI(TAG, "Proto FAST ramp: divider-family step %.3f -> %.3f MHz (classic)", f, next);
+        }
+        if (got <= 0.0f) {
+            ESP_LOGE(TAG, "Proto FAST ramp: PLL step to %.3f MHz failed", next);
+            break;
+        }
+        f = got;
+        steps++;
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.actual_frequency = f;
+        if (dwell_ms > 0) vTaskDelay(pdMS_TO_TICKS(dwell_ms));
+    }
+    ESP_LOGW(TAG, "Proto FAST ramp reached %.3f MHz in %d %s PLL steps, %.2f s",
+        f, steps, classic_mode ? "classic" : "live", (double)(esp_timer_get_time() - t0) / 1e6);
+
+    // Qualify where we landed; on failure step down live one entry at a time.
+    MC3_set_live_pll_mode(true);
+    bool ok = false;
+    for (int tries = 0; tries < 12 && f > 0.0f; tries++) {
+        mc3_qualification_result_t result = {0};
+        ok = qualify_proto_frequency_step(GLOBAL_STATE, f, &result);
+        if (proto_qualification_overtemp) {
+            proto_qualification_overtemp = false;
+            proto_ramp_aborted_overtemp = true;
+            ok = false;
+            break;
+        }
+        if (ok) break;
+        // step down to previous table entry
+        float prev = 0.0f, probe = 0.0f;
+        while ((probe = MC3_next_pll_frequency(probe)) > 0.0f && probe < f - 0.001f) prev = probe;
+        if (prev <= 0.0f) break;
+        ESP_LOGW(TAG, "Proto FAST ramp: %.3f MHz rejected, stepping live down to %.3f MHz", f, prev);
+        f = prev;
+    }
+    MC3_set_live_pll_mode(false);
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active = 0;
+    if (!ok) {
+        return false;
+    }
+    if (f < target - 0.001f) {
+        GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = f;
+        nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, f);
+        ESP_LOGW(TAG, "Persisted safe Proto frequency %.3f MHz instead of requested %.0f MHz", f, target);
+    }
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = f *
+        GLOBAL_STATE->DEVICE_CONFIG.family.asic.small_core_count *
+        GLOBAL_STATE->DEVICE_CONFIG.family.asic_count / 1000.0f;
+    ESP_LOGI(TAG, "Proto qualified through %.3f MHz (fast live ramp, total %.2f s)",
+        f, (double)(esp_timer_get_time() - t0) / 1e6);
+    return true;
 }
