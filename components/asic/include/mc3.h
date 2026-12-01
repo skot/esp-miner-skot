@@ -52,6 +52,23 @@ void MC3_set_version_mask(uint32_t version_mask);
 int MC3_set_max_baud(void);
 int MC3_set_default_baud(void);
 float MC3_send_hash_frequency(float frequency);
+/** Smallest PLL table frequency strictly above above_mhz, or 0 if none. */
+float MC3_next_pll_frequency(float above_mhz);
+/** Live PLL mode: change PLL0 dividers without stopping PLL or work. */
+void MC3_set_live_pll_mode(bool enabled);
+int MC3_pll_family_for(float target_mhz);
+int MC3_active_pll_family(void);
+void MC3_select_pll_family(float target_mhz);
+void MC3_set_chip_trim(const int8_t *trim, uint8_t count);
+uint8_t MC3_get_chip_frequencies(float *out, uint8_t max);
+/** Change PLL0 live (no PLL stop, work keeps running). Returns achieved MHz or 0. */
+float MC3_set_frequency_live(float frequency);
+/** True when both frequencies use the same divider family (live FBDIV-only stepping). */
+bool MC3_pll_same_divider_family(float a_mhz, float b_mhz);
+/** Frequency N FBDIV counts from from_mhz (negative = down), crossing families via the legacy table. */
+float MC3_step_frequency(float from_mhz, int fbdiv_steps);
+/** Classic PLL change (PLL stopped, lock-wait before ungating). For divider-family switches. */
+float MC3_set_frequency_classic(float frequency);
 bool MC3_ramp_hash_frequency(void * GLOBAL_STATE);
 bool MC3_start_qualification_work(void * GLOBAL_STATE);
 bool MC3_refresh_qualification_work(void * GLOBAL_STATE);

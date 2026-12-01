@@ -27,4 +27,17 @@ esp_err_t asic_prepare_power(const GlobalState *GLOBAL_STATE);
  */
 uint8_t asic_initialize(GlobalState *GLOBAL_STATE, asic_init_mode_t mode, uint32_t stabilization_delay_ms);
 
+/**
+ * Read every MC3 PVT voltage tap and log D0-D3 internal domain voltages per ASIC.
+ * Diagnostic only: performs a voltage-sensor sweep, no PLL/work changes.
+ */
+void log_proto_pvt_stack_voltages(GlobalState *GLOBAL_STATE, const char *profile, uint8_t expected_chip_count);
+
+/**
+ * Re-qualify a running Proto chain from its current frequency to
+ * POWER_MANAGEMENT_MODULE.frequency_value in 25 MHz steps, without a power cycle.
+ * Returns 1 on success, 0 on failure (caller should power-cycle), -1 on over-temperature.
+ */
+int asic_proto_retarget_frequency(GlobalState *GLOBAL_STATE, float current_frequency_mhz);
+
 #endif /* ASIC_INIT_H_ */

@@ -264,6 +264,38 @@ components:
           description: Board-level series voltage domains in millivolts, ordered from ground to regulator output
           items:
             type: number
+        asicDomainVoltages:
+          type: array
+          description: Per-ASIC MC3 internal domain voltages D0-D3 in millivolts (0 = sensor invalid)
+          items:
+            type: array
+            items:
+              type: number
+        asicDomainThroughput:
+          type: array
+          description: Per-ASIC MC3 internal domain throughput D0-D3 in percent of ideal, from the latest qualification step
+          items:
+            type: array
+            items:
+              type: number
+        qualActive:
+          type: integer
+          description: 1 while ASIC frequency qualification is running
+        qualFrequency:
+          type: number
+          description: Frequency of the latest qualification step in MHz
+        qualThroughput:
+          type: number
+          description: Total throughput of the latest qualification step in percent
+        qualMinChip:
+          type: number
+          description: Lowest per-chip throughput of the latest qualification step in percent
+        qualBalance:
+          type: integer
+          description: Upper minus lower half-stack voltage at the latest qualification step in millivolts
+        qualStatus:
+          type: string
+          description: Result of the latest qualification step (PASS or REJECT)
         current:
           type: number
           description: Current draw in milliamps

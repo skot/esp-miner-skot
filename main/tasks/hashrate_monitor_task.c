@@ -216,11 +216,15 @@ void hashrate_monitor_task(void *pvParameters)
             }
             pthread_mutex_unlock(&HASHRATE_MONITOR_MODULE->lock);
 
-            SYSTEM_MODULE->current_hashrate = current_hashrate;
+            // Hold the last published value (e.g. from qualification) until the
+            // first real measurement after init arrives.
+            if (current_hashrate > 0.0f || SYSTEM_MODULE->current_hashrate <= 0.0f) {
+                SYSTEM_MODULE->current_hashrate = current_hashrate;
+            }
             SYSTEM_MODULE->error_percentage = current_hashrate > 0 ? error_hashrate / current_hashrate * 100.f : 0;
 
             if (current_hashrate > 0.0f) update_hashrate_averages(SYSTEM_MODULE);
-        } else {
+        } else if (!GLOBAL_STATE->POWER_MANAGEMENT_MODULE.qual_active) {
             SYSTEM_MODULE->current_hashrate = 0;
         }
 
