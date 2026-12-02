@@ -102,6 +102,7 @@ void stratum_v2_close_connection(GlobalState *GLOBAL_STATE)
     sv2_conn_t *conn = s_v2_conn;
     s_v2_conn = NULL;
 
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
     SYSTEM_reset_pool_session(GLOBAL_STATE);
     stratum_timing_reset(&s_v2_timing);
     pthread_mutex_unlock(&GLOBAL_STATE->transport_mutex);
@@ -232,6 +233,7 @@ static void stratum_v2_handle_new_extended_mining_job(GlobalState *GLOBAL_STATE,
         job->clean_jobs = false;
 
         GLOBAL_STATE->SYSTEM_MODULE.work_received++;
+        GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
         SYSTEM_notify_new_ntime(GLOBAL_STATE, job->ntime);
         if (GLOBAL_STATE->create_jobs_task_handle) {
             xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, slot, eSetValueWithOverwrite);
@@ -287,6 +289,7 @@ static void stratum_v2_handle_new_mining_job(GlobalState *GLOBAL_STATE, sv2_conn
         job->clean_jobs = false;
 
         GLOBAL_STATE->SYSTEM_MODULE.work_received++;
+        GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
         SYSTEM_notify_new_ntime(GLOBAL_STATE, job->ntime);
         if (GLOBAL_STATE->create_jobs_task_handle) {
             xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, slot, eSetValueWithOverwrite);
@@ -348,6 +351,7 @@ static void stratum_v2_handle_set_new_prev_hash(GlobalState *GLOBAL_STATE, sv2_c
         }
 
         GLOBAL_STATE->SYSTEM_MODULE.work_received++;
+        GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
         SYSTEM_notify_new_ntime(GLOBAL_STATE, job->ntime);
         if (GLOBAL_STATE->create_jobs_task_handle) {
             xTaskNotify(GLOBAL_STATE->create_jobs_task_handle, slot, eSetValueWithOverwrite);

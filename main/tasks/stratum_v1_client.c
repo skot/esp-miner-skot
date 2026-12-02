@@ -128,6 +128,7 @@ void stratum_v1_close_connection(GlobalState *GLOBAL_STATE)
     sv1_conn_t *conn = s_v1_conn;
     s_v1_conn = NULL;
 
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
     SYSTEM_reset_pool_session(GLOBAL_STATE);
     stratum_timing_reset(&s_v1_timing);
     pthread_mutex_unlock(&GLOBAL_STATE->transport_mutex);
@@ -312,6 +313,7 @@ esp_err_t stratum_v1_run(GlobalState *GLOBAL_STATE, uint16_t pool_idx)
                     ESP_LOGW(TAG, "Ignoring duplicate notify for job %s", target_job->job_id);
                 } else {
                     GLOBAL_STATE->SYSTEM_MODULE.work_received++;
+                    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
                     SYSTEM_notify_new_ntime(GLOBAL_STATE, target_job->ntime);
                     
                     target_job->pool_id = (uint8_t)pool_idx;

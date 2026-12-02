@@ -99,6 +99,9 @@ typedef struct SystemModule
     float cpu_usage;
     double pool_difficulty;
     char pool_connection_info[64];
+    // A pool connection is open and has sent work. Set on each job, cleared
+    // when the connection closes.
+    bool pool_connected;
     char primary_pool_error[64];
     char pool_banner[128];
     bool overheat_mode;

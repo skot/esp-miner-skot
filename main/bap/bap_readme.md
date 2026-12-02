@@ -301,6 +301,20 @@ counts hashrate per chip, so it does not send `domainHashrate`; families with
 more than one hash-counting domain send it only when it cannot be confused
 with the rail and clock domains.
 
+### Pool status for bonanzaDisplay
+
+While `shares` is subscribed, the host also pushes these on change:
+
+| Property | Example | Meaning |
+| --- | --- | --- |
+| `poolConnected` | `1` | `1` while a pool connection is open and has sent work, `0` otherwise |
+| `poolJobs` | `1284` | Jobs received from the pool, a whole number |
+
+`poolConnected` goes to `1` with the first job on a connection and back to
+`0` when that connection closes, so a pool that accepts the connection but
+never sends work reads as down. `poolJobs` restarts from `0` when the host
+reconnects or switches pools.
+
 ### Setup network name for bonanzaDisplay's WiFi setup screen
 
 In AP mode the host refuses requests and subscriptions, so it pushes the name

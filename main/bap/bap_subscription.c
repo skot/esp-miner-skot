@@ -43,6 +43,8 @@ typedef struct {
     char voltage[32];
     char current[32];
     char shares[64];
+    char pool_connected[4];
+    char pool_jobs[24];
     char fan_speed[32];
     char best_difficulty[32];
     char block_height[32];
@@ -72,6 +74,8 @@ typedef struct {
     bool voltage;
     bool current;
     bool shares;
+    bool pool_connected;
+    bool pool_jobs;
     bool fan_speed;
     bool best_difficulty;
     bool block_height;
@@ -282,6 +286,8 @@ void BAP_subscription_handle_subscribe(const char *parameter, const char *value)
                 break;
             case BAP_PARAM_SHARES:
                 last_values_valid.shares = false;
+                last_values_valid.pool_connected = false;
+                last_values_valid.pool_jobs = false;
                 break;
             case BAP_PARAM_FAN_SPEED:
                 last_values_valid.fan_speed = false;
@@ -449,7 +455,16 @@ void BAP_send_subscription_update(GlobalState *state) {
                             char shares_ar_str[64];
                             snprintf(shares_ar_str, sizeof(shares_ar_str), "%" PRIu64 "/%" PRIu64, state->SYSTEM_MODULE.shares_accepted, state->SYSTEM_MODULE.shares_rejected);
                             BAP_send_if_changed("shares", shares_ar_str, last_values.shares, sizeof(last_values.shares), &last_values_valid.shares);
-                            
+
+                            // Pool status for bonanzaDisplay: whether the pool
+                            // connection is up, and how many jobs it has sent.
+                            BAP_send_if_changed("poolConnected", state->SYSTEM_MODULE.pool_connected ? "1" : "0",
+                                                last_values.pool_connected, sizeof(last_values.pool_connected),
+                                                &last_values_valid.pool_connected);
+                            char pool_jobs_str[24];
+                            snprintf(pool_jobs_str, sizeof(pool_jobs_str), "%" PRIu64, state->SYSTEM_MODULE.work_received);
+                            BAP_send_if_changed("poolJobs", pool_jobs_str, last_values.pool_jobs, sizeof(last_values.pool_jobs),
+                                                &last_values_valid.pool_jobs);
                         }
                         break;
 

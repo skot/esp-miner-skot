@@ -510,3 +510,54 @@ TEST_CASE("BAP per-chip lists are left out when the board cannot fill them", "[a
     TEST_ASSERT_EQUAL(8, sent);
     release_fixture(state);
 }
+
+TEST_CASE("BAP shares subscription pushes the pool connection and job count", "[asic][bap][display]")
+{
+    GlobalState *state = fixture();
+    command("BAP,SUB,shares,1000", 1);
+    TEST_ASSERT_EQUAL(1, sent);
+    BAP_send_subscription_update(state);
+    // Before the pool has sent anything.
+    expect(1, BAP_CMD_RES, "shares", "0/0");
+    expect(2, BAP_CMD_RES, "poolConnected", "0");
+    expect(3, BAP_CMD_RES, "poolJobs", "0");
+    TEST_ASSERT_EQUAL(4, sent);
+
+    // The first job arrives: both change.
+    state->SYSTEM_MODULE.pool_connected = true;
+    state->SYSTEM_MODULE.work_received = 1;
+    clock_us += 1000000;
+    BAP_send_subscription_update(state);
+    expect(4, BAP_CMD_RES, "poolConnected", "1");
+    expect(5, BAP_CMD_RES, "poolJobs", "1");
+    TEST_ASSERT_EQUAL(6, sent);
+
+    // Only what changes is sent again.
+    clock_us += 1000000;
+    BAP_send_subscription_update(state);
+    TEST_ASSERT_EQUAL(6, sent);
+    state->SYSTEM_MODULE.work_received = 1284;
+    clock_us += 1000000;
+    BAP_send_subscription_update(state);
+    expect(6, BAP_CMD_RES, "poolJobs", "1284");
+    TEST_ASSERT_EQUAL(7, sent);
+
+    // The connection drops and the count restarts.
+    state->SYSTEM_MODULE.pool_connected = false;
+    state->SYSTEM_MODULE.work_received = 0;
+    clock_us += 1000000;
+    BAP_send_subscription_update(state);
+    expect(7, BAP_CMD_RES, "poolConnected", "0");
+    expect(8, BAP_CMD_RES, "poolJobs", "0");
+    TEST_ASSERT_EQUAL(9, sent);
+
+    // Renewing the subscription resends the current values.
+    command("BAP,SUB,shares,1000", 1);
+    clock_us += 1000000;
+    BAP_send_subscription_update(state);
+    expect(10, BAP_CMD_RES, "shares", "0/0");
+    expect(11, BAP_CMD_RES, "poolConnected", "0");
+    expect(12, BAP_CMD_RES, "poolJobs", "0");
+    TEST_ASSERT_EQUAL(13, sent);
+    release_fixture(state);
+}
